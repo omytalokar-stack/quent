@@ -62,7 +62,7 @@ interface BackendScreenerSnapshot {
 export interface BackendDashboardSnapshot {
   wallet: BackendWalletSnapshot;
   openPositions: PaperPosition[];
-  tradeHistory: PaperTradeHistory[];
+  tradeHistory?: PaperTradeHistory[];
   dailyRiskState: DailyRiskState;
   screenerCoins: ScreenerCoinData[];
   screenerFeedConnected: boolean;
@@ -130,21 +130,30 @@ function mapHistory(trade: BackendTradeRecord): PaperTradeHistory {
   };
 }
 
-export async function fetchBackendDashboard(): Promise<BackendDashboardSnapshot> {
+export async function fetchBackendTradeHistory(): Promise<PaperTradeHistory[]> {
+  const historyPage = await getJson<BackendTradeHistoryPage>(
+    '/api/trades/history?page=1&limit=30'
+  );
+  return historyPage.trades.map(mapHistory);
+}
+
+export async function fetchBackendDashboard(
+  includeHistory = true
+): Promise<BackendDashboardSnapshot> {
   const health = await getJson<BackendHealth>('/api/health');
   if (!health.databaseReady) {
     throw new Error('Backend is running, but MongoDB is not ready');
   }
-  const [wallet, openTrades, historyPage, screener] = await Promise.all([
+  const [wallet, openTrades, screener, tradeHistory] = await Promise.all([
     getJson<BackendWalletSnapshot>('/api/wallet'),
     getJson<BackendTradeRecord[]>('/api/trades/open'),
-    getJson<BackendTradeHistoryPage>('/api/trades/history?page=1&limit=100'),
     getJson<BackendScreenerSnapshot>('/api/screener/status'),
+    includeHistory ? fetchBackendTradeHistory() : Promise.resolve(undefined),
   ]);
   return {
     wallet,
     openPositions: openTrades.map(mapPosition),
-    tradeHistory: historyPage.trades.map(mapHistory),
+    ...(tradeHistory ? { tradeHistory } : {}),
     dailyRiskState: {
       utcDate: wallet.circuitBreakerDate,
       dayStartEquity: wallet.dayStartEquity,

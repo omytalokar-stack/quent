@@ -19,7 +19,10 @@ import {
   fetchHistoricalCandles,
 } from './utils/binance.ts';
 import { getTopOpportunitySymbols, MultiCoinScanner } from './utils/screener.ts';
-import { fetchBackendDashboard } from './utils/backendApi.ts';
+import {
+  fetchBackendDashboard,
+  fetchBackendTradeHistory,
+} from './utils/backendApi.ts';
 import type { BackendWalletSnapshot } from './utils/backendApi.ts';
 import { soundService } from './utils/sound.ts';
 import { Header } from './components/Header.tsx';
@@ -98,6 +101,10 @@ export default function App() {
   const marketRequestIdRef = useRef(0);
   const backendConnectionRef = useRef<'checking' | 'connected' | 'offline'>('checking');
   const backendFailureLoggedRef = useRef(false);
+  const previousTradeCountRef = useRef<number | null>(null);
+  const historyLoadedRef = useRef(false);
+  const historyRequestRef = useRef<Promise<PaperTradeHistory[]> | null>(null);
+  const historyScreenWasOpenRef = useRef(false);
 
   // Paper Trading State
   const [paperBalance, setPaperBalance] = useState(10000);
@@ -240,12 +247,39 @@ export default function App() {
   screenerCoinsRef.current = screenerCoins;
   currentSymbolRef.current = symbol;
 
+  const refreshBackendTradeHistory = useCallback(async () => {
+    if (historyRequestRef.current) return historyRequestRef.current;
+
+    const request = fetchBackendTradeHistory().then((history) => {
+      historyLoadedRef.current = true;
+      setTradeHistory(history);
+      return history;
+    });
+    historyRequestRef.current = request;
+    try {
+      return await request;
+    } finally {
+      if (historyRequestRef.current === request) historyRequestRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const syncBackend = async () => {
       if (!active || document.hidden) return;
       try {
-        const snapshot = await fetchBackendDashboard();
+        const snapshot = await fetchBackendDashboard(!historyLoadedRef.current);
+        if (!active) return;
+        const tradeCount = snapshot.wallet.winCount + snapshot.wallet.lossCount;
+        const tradeCountChanged = previousTradeCountRef.current !== null &&
+          previousTradeCountRef.current !== tradeCount;
+        previousTradeCountRef.current = tradeCount;
+        if (snapshot.tradeHistory) {
+          historyLoadedRef.current = true;
+          setTradeHistory(snapshot.tradeHistory);
+        } else if (tradeCountChanged) {
+          await refreshBackendTradeHistory();
+        }
         if (!active) return;
         backendConnectionRef.current = 'connected';
         backendFailureLoggedRef.current = false;
@@ -258,7 +292,6 @@ export default function App() {
         ));
         openPositionsRef.current = snapshot.openPositions;
         setOpenPositions(snapshot.openPositions);
-        setTradeHistory(snapshot.tradeHistory);
         dailyRiskStateRef.current = snapshot.dailyRiskState;
         setDailyRiskState(snapshot.dailyRiskState);
         setIsAccountLoaded(true);
@@ -309,6 +342,17 @@ export default function App() {
       if (syncTimer !== undefined) window.clearInterval(syncTimer);
     };
   }, []);
+
+  useEffect(() => {
+    const historyScreenOpen = activeTab === 'trades' || isOrderHistoryOpen;
+    const wasOpen = historyScreenWasOpenRef.current;
+    historyScreenWasOpenRef.current = historyScreenOpen;
+    if (!historyScreenOpen || wasOpen || backendStatus !== 'connected') return;
+
+    void refreshBackendTradeHistory().catch((error: unknown) => {
+      console.error('Could not refresh cloud trade history:', error);
+    });
+  }, [activeTab, isOrderHistoryOpen, backendStatus, refreshBackendTradeHistory]);
 
   const getActiveDailyRiskState = useCallback(() => {
     const activeState = rollDailyRiskState(dailyRiskStateRef.current, paperEquityRef.current);
