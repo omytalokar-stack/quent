@@ -4,9 +4,13 @@ import PaperTrade from '../src/models/PaperTrade.js';
 import {
   TradingEngine,
   calculateTp1Transition,
+  getEntryGuardReason,
   getReconnectDelay,
   getTradeActionForPrice,
   hasOpenDirectionalRisk,
+  parseMinTp1Pct,
+  parsePausedSymbols,
+  parseStrictLongHtf,
   rankOpportunityCoins,
   shouldSecureBreakeven,
   unrealizedPnl,
@@ -88,6 +92,76 @@ test('opportunity ranking prioritizes directional consensus then volume spike', 
     { symbol: 'ETHUSDT', consensusScore: 8, volumeSpikeRatio: 2 },
     { symbol: 'BTCUSDT', consensusScore: 8, volumeSpikeRatio: 3 },
   ]).map((coin) => coin.symbol), ['BTCUSDT', 'ETHUSDT']);
+});
+
+test('default entry guard config pauses configured symbols and leaves others eligible', () => {
+  const pausedSymbols = parsePausedSymbols();
+  assert.equal(parseMinTp1Pct(), 0.008);
+  assert.equal(parseStrictLongHtf(), true);
+  assert.equal(parseStrictLongHtf('false'), false);
+  assert.deepEqual([...pausedSymbols], ['XRPUSDT', 'SOLUSDT', 'DOGEUSDT']);
+  assert.deepEqual(
+    [...parsePausedSymbols(' xrpUsdt, SOLUSDT , dogeusdt ')],
+    ['XRPUSDT', 'SOLUSDT', 'DOGEUSDT']
+  );
+  assert.equal(parsePausedSymbols('NONE').size, 0);
+
+  for (const symbol of pausedSymbols) {
+    assert.match(getEntryGuardReason({
+      symbol,
+      side: 'LONG',
+      entryPrice: 100,
+      tp1Price: 101,
+      pausedSymbols,
+      minTp1Pct: 0.008,
+      strictLongHtf: false,
+    }), /PAUSED_SYMBOLS/);
+  }
+  assert.equal(getEntryGuardReason({
+    symbol: 'ADAUSDT',
+    side: 'LONG',
+    entryPrice: 100,
+    tp1Price: 101,
+    pausedSymbols,
+    minTp1Pct: 0.008,
+    strictLongHtf: false,
+  }), null);
+});
+
+test('minimum TP1 fee-buffer gate rejects short distances and accepts the 0.80% boundary', () => {
+  const getReason = (tp1Price) => getEntryGuardReason({
+    symbol: 'ADAUSDT',
+    side: 'SHORT',
+    entryPrice: 100,
+    tp1Price,
+    pausedSymbols: new Set(),
+    minTp1Pct: 0.008,
+    strictLongHtf: false,
+  });
+
+  assert.match(getReason(100.79), /below the configured minimum/);
+  assert.equal(getReason(100.8), null);
+  assert.equal(getReason(99.2), null);
+});
+
+test('strict LONG HTF gate requires price above both EMA200 values and does not affect SHORT', () => {
+  const getReason = (side, higherTimeframeEma, strictLongHtf = true) => getEntryGuardReason({
+    symbol: 'ADAUSDT',
+    side,
+    entryPrice: 100,
+    tp1Price: 101,
+    higherTimeframeEma,
+    pausedSymbols: new Set(),
+    minTp1Pct: 0.008,
+    strictLongHtf,
+  });
+
+  assert.match(getReason('LONG', null), /EMA200 data is unavailable/);
+  assert.match(getReason('LONG', { ema1h: 101, ema4h: 90 }), /not strictly above both/);
+  assert.match(getReason('LONG', { ema1h: 90, ema4h: 100 }), /not strictly above both/);
+  assert.equal(getReason('LONG', { ema1h: 90, ema4h: 99 }), null);
+  assert.equal(getReason('LONG', null, false), null);
+  assert.equal(getReason('SHORT', null), null);
 });
 
 test('TP1 closes half the size, releases half the margin, and trails beyond breakeven', () => {

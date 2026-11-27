@@ -15,6 +15,106 @@ const MAX_TICKS_PER_SYMBOL = 50;
 const INITIAL_BALANCE = 10_000;
 const MAX_MARGIN_PER_TRADE = 2_500;
 const WS_BASE = 'wss://stream.binance.com:9443/stream?streams=';
+const DEFAULT_PAUSED_SYMBOLS = 'XRPUSDT,SOLUSDT,DOGEUSDT';
+const DEFAULT_MIN_TP1_PCT = 0.008;
+const DEFAULT_STRICT_LONG_HTF = true;
+const HTF_EMA_PERIOD = 200;
+const HTF_EMA_CACHE_TTL_MS = 15 * 60 * 1_000;
+const HTF_EMA_FAILURE_CACHE_TTL_MS = 60 * 1_000;
+
+export function parsePausedSymbols(value = DEFAULT_PAUSED_SYMBOLS) {
+  const configuredSymbols = String(value).trim();
+  if (configuredSymbols.toUpperCase() === 'NONE') return new Set();
+
+  const symbols = new Set(
+    configuredSymbols
+      .split(',')
+      .map((symbol) => symbol.trim().toUpperCase())
+      .filter(Boolean)
+  );
+  return symbols.size > 0
+    ? symbols
+    : new Set(DEFAULT_PAUSED_SYMBOLS.split(','));
+}
+
+export function parseMinTp1Pct(value = DEFAULT_MIN_TP1_PCT) {
+  if (value === undefined || String(value).trim() === '') return DEFAULT_MIN_TP1_PCT;
+  const parsed = Number(value);
+  if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  console.warn(
+    `[TradingEngine] Invalid MIN_TP1_PCT value "${value}"; using ${DEFAULT_MIN_TP1_PCT}.`
+  );
+  return DEFAULT_MIN_TP1_PCT;
+}
+
+export function parseStrictLongHtf(value = DEFAULT_STRICT_LONG_HTF) {
+  if (value === undefined || String(value).trim() === '') return DEFAULT_STRICT_LONG_HTF;
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes'].includes(normalized)) return true;
+  if (['false', '0', 'no'].includes(normalized)) return false;
+  console.warn(
+    `[TradingEngine] Invalid STRICT_LONG_HTF value "${value}"; using ${DEFAULT_STRICT_LONG_HTF}.`
+  );
+  return DEFAULT_STRICT_LONG_HTF;
+}
+
+const PAUSED_SYMBOLS = parsePausedSymbols(process.env.PAUSED_SYMBOLS);
+const MIN_TP1_PCT = parseMinTp1Pct(process.env.MIN_TP1_PCT);
+const STRICT_LONG_HTF = parseStrictLongHtf(process.env.STRICT_LONG_HTF);
+
+export function getEntryGuardReason({
+  symbol,
+  side,
+  entryPrice,
+  tp1Price,
+  higherTimeframeEma,
+  pausedSymbols = PAUSED_SYMBOLS,
+  minTp1Pct = MIN_TP1_PCT,
+  strictLongHtf = STRICT_LONG_HTF,
+}) {
+  if (pausedSymbols.has(String(symbol ?? '').trim().toUpperCase())) {
+    return 'symbol is paused by PAUSED_SYMBOLS';
+  }
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(tp1Price)) {
+    return 'entry or TP1 price is invalid';
+  }
+
+  const tp1Distance = Math.abs(tp1Price - entryPrice) / entryPrice;
+  const thresholdTolerance = Number.EPSILON * Math.max(1, Math.abs(minTp1Pct)) * 4;
+  if (!Number.isFinite(tp1Distance) || tp1Distance + thresholdTolerance < minTp1Pct) {
+    return `TP1 distance ${(tp1Distance * 100).toFixed(2)}% is below the configured minimum ${(minTp1Pct * 100).toFixed(2)}%`;
+  }
+
+  if (side === 'LONG' && strictLongHtf) {
+    if (
+      !higherTimeframeEma ||
+      !Number.isFinite(higherTimeframeEma.ema1h) ||
+      !Number.isFinite(higherTimeframeEma.ema4h)
+    ) {
+      return '1H/4H EMA200 data is unavailable';
+    }
+    if (!(entryPrice > higherTimeframeEma.ema1h && entryPrice > higherTimeframeEma.ema4h)) {
+      return 'price is not strictly above both 1H and 4H EMA200';
+    }
+  }
+
+  return null;
+}
+
+function calculateEma200(closes) {
+  if (closes.length < HTF_EMA_PERIOD) {
+    throw new Error(`only ${closes.length}/${HTF_EMA_PERIOD} closed candles are available`);
+  }
+
+  let ema = closes
+    .slice(0, HTF_EMA_PERIOD)
+    .reduce((total, close) => total + close, 0) / HTF_EMA_PERIOD;
+  const multiplier = 2 / (HTF_EMA_PERIOD + 1);
+  for (let index = HTF_EMA_PERIOD; index < closes.length; index += 1) {
+    ema = closes[index] * multiplier + ema * (1 - multiplier);
+  }
+  return ema;
+}
 
 function utcDateKey(date = new Date()) {
   return date.toISOString().slice(0, 10);
@@ -123,6 +223,8 @@ export class TradingEngine {
     this.started = false;
     this.stopping = false;
     this.symbolQueues = new Map();
+    this.higherTimeframeEmaCache = new Map();
+    this.higherTimeframeEmaRequests = new Map();
   }
 
   async start() {
@@ -186,6 +288,67 @@ export class TradingEngine {
         this.metrics.set(symbol, this.errorMetrics(symbol, error));
       }
     }));
+  }
+
+  async fetchHigherTimeframeEma(symbol, interval) {
+    const url = new URL('https://api.binance.com/api/v3/klines');
+    url.searchParams.set('symbol', symbol);
+    url.searchParams.set('interval', interval);
+    url.searchParams.set('limit', String(HTF_EMA_PERIOD + 1));
+    const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) {
+      throw new Error(`Binance ${interval} klines returned HTTP ${response.status}`);
+    }
+
+    const rows = await response.json();
+    if (!Array.isArray(rows)) {
+      throw new Error(`Binance ${interval} klines returned a non-array response`);
+    }
+    const now = Date.now();
+    const closes = rows
+      .filter((row) =>
+        Array.isArray(row) &&
+        Number.isFinite(Number(row[4])) &&
+        Number.isFinite(Number(row[6])) &&
+        Number(row[6]) < now
+      )
+      .map((row) => Number(row[4]));
+    return calculateEma200(closes);
+  }
+
+  async getHigherTimeframeEma(symbol) {
+    const cached = this.higherTimeframeEmaCache.get(symbol);
+    const cacheTtl = cached && Number.isFinite(cached.ema1h) && Number.isFinite(cached.ema4h)
+      ? HTF_EMA_CACHE_TTL_MS
+      : HTF_EMA_FAILURE_CACHE_TTL_MS;
+    if (cached && Date.now() - cached.fetchedAt < cacheTtl) return cached;
+
+    const currentRequest = this.higherTimeframeEmaRequests.get(symbol);
+    if (currentRequest) return currentRequest;
+
+    const request = Promise.all([
+      this.fetchHigherTimeframeEma(symbol, '1h'),
+      this.fetchHigherTimeframeEma(symbol, '4h'),
+    ])
+      .then(([ema1h, ema4h]) => ({ ema1h, ema4h, fetchedAt: Date.now() }))
+      .catch((error) => {
+        console.error(
+          `[TradingEngine] Could not load 1H/4H EMA200 for ${symbol}; LONG entries will be blocked:`,
+          error
+        );
+        return { ema1h: null, ema4h: null, fetchedAt: Date.now() };
+      })
+      .then((context) => {
+        this.higherTimeframeEmaCache.set(symbol, context);
+        return context;
+      })
+      .finally(() => {
+        if (this.higherTimeframeEmaRequests.get(symbol) === request) {
+          this.higherTimeframeEmaRequests.delete(symbol);
+        }
+      });
+    this.higherTimeframeEmaRequests.set(symbol, request);
+    return request;
   }
 
   replaceCandles(symbol, candles) {
@@ -598,6 +761,24 @@ export class TradingEngine {
     const rankedCoins = rankOpportunityCoins(
       coinMetrics.filter((coin) => opportunitySymbols.has(coin.symbol))
     );
+    const higherTimeframeEmaBySymbol = new Map();
+    if (STRICT_LONG_HTF) {
+      const longCandidates = new Set(
+        rankedCoins
+          .filter((coin) =>
+            coin?.tradeSetup?.side === 'BUY' &&
+            !PAUSED_SYMBOLS.has(String(coin.symbol ?? '').trim().toUpperCase())
+          )
+          .map((coin) => coin.symbol)
+      );
+      await Promise.all([...longCandidates].map(async (symbol) => {
+        higherTimeframeEmaBySymbol.set(
+          symbol,
+          await this.getHigherTimeframeEma(symbol)
+        );
+      }));
+    }
+
     const session = await mongoose.startSession();
     let openedTrades = [];
     try {
@@ -637,6 +818,23 @@ export class TradingEngine {
 
           const entryPrice = priceQuote.price;
           const atr = setup.atrValue;
+          const stopLoss = side === 'LONG' ? entryPrice - 1.5 * atr : entryPrice + 1.5 * atr;
+          const tp1Price = side === 'LONG' ? entryPrice + 1.5 * atr : entryPrice - 1.5 * atr;
+          const tp2Price = side === 'LONG' ? entryPrice + 3 * atr : entryPrice - 3 * atr;
+          const entryGuardReason = getEntryGuardReason({
+            symbol,
+            side,
+            entryPrice,
+            tp1Price,
+            higherTimeframeEma: higherTimeframeEmaBySymbol.get(symbol),
+          });
+          if (entryGuardReason) {
+            console.info(
+              `[TradingEngine] Skipping new ${side} entry for ${symbol}: ${entryGuardReason}.`
+            );
+            continue;
+          }
+
           const trade = {
             symbol,
             side,
@@ -646,9 +844,9 @@ export class TradingEngine {
             initialQuantity: margin / entryPrice,
             remainingQuantity: margin / entryPrice,
             margin,
-            stopLoss: side === 'LONG' ? entryPrice - 1.5 * atr : entryPrice + 1.5 * atr,
-            tp1Price: side === 'LONG' ? entryPrice + 1.5 * atr : entryPrice - 1.5 * atr,
-            tp2Price: side === 'LONG' ? entryPrice + 3 * atr : entryPrice - 3 * atr,
+            stopLoss,
+            tp1Price,
+            tp2Price,
             openedAt: new Date(),
           };
           await PaperTrade.create([trade], { session });
